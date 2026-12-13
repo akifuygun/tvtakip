@@ -295,6 +295,100 @@ final class ImportShowTest extends DatabaseTestCase
         $this->assertSame(['1-2'], $this->watched($other));
     }
 
+    public function testAShowMovesToTheImdbIdTheProvidersReplacedItsOwnWith(): void
+    {
+        $episodes = [
+            ['season' => 1, 'number' => 1, 'air_date' => Clock::day(-10)],
+            ['season' => 1, 'number' => 2, 'air_date' => Clock::day(-3)],
+        ];
+        $this->providers->tmdbShow(800, 'tt1000010', [], $episodes)->tvmazeShow(80, 'tt1000010')->tvdbUnknown('tt1000010');
+        import_show($this->pdo, 'tt1000010', background: true);
+        $show = $this->rows('SELECT tmdb_id, tvmaze_id FROM shows')[0];
+        $this->assertSame([800, 80], [(int) $show['tmdb_id'], (int) $show['tvmaze_id']]);
+        $viewer = $this->user();
+        $this->watch($viewer, 'tt1000010', '1-1');
+        $rows = array_column($this->episodes('tt1000010'), 'id');
+
+        // IMDB replaced the id: TMDB's record of the show links a new one, and
+        // no provider finds the show by the old one any more.
+        $this->newProviders()->tmdbShow(800, 'tt1000011', [], $episodes)->tvdbUnknown('tt1000011');
+        $this->assertSame('tt1000011', import_show($this->pdo, 'tt1000010', background: true));
+
+        $this->assertSame(['tt1000011'], array_column($this->rows('SELECT imdb_id FROM shows'), 'imdb_id'));
+        $this->assertSame($rows, array_column($this->episodes('tt1000011'), 'id'), 'the same episode rows, moved');
+        $this->assertSame('tt1000011', $this->value('SELECT show_imdb_id FROM user_shows WHERE user_id = ?', [$viewer]));
+        $this->assertSame(['1-1'], $this->watched($viewer));
+        $this->assertSame(80, (int) $this->value('SELECT tvmaze_id FROM shows'), 'kept while TVmaze links no new id');
+    }
+
+    public function testAShowOnlyTvmazeListsMovesByTvmazesOwnIdOfIt(): void
+    {
+        $episodes = [['season' => 1, 'number' => 1, 'airdate' => Clock::day(-10)]];
+        $this->providers->tvmazeShow(81, 'tt1000012', [], $episodes)->tvdbUnknown('tt1000012');
+        import_show($this->pdo, 'tt1000012', background: true);
+        $this->assertNull($this->value('SELECT tmdb_id FROM shows'));
+        $viewer = $this->user();
+        $this->watch($viewer, 'tt1000012', '1-1');
+
+        $this->newProviders()->tvmazeShow(81, 'tt1000013', [], $episodes)->tvdbUnknown('tt1000013');
+        $this->assertSame('tt1000013', import_show($this->pdo, 'tt1000012', background: true));
+
+        $this->assertSame(['tt1000013'], array_column($this->rows('SELECT imdb_id FROM shows'), 'imdb_id'));
+        $this->assertSame(['1-1'], $this->watched($viewer));
+    }
+
+    public function testAShowWhoseNewImdbIdIsCachedAsWellIsFoldedIntoIt(): void
+    {
+        $episodes = [
+            ['season' => 1, 'number' => 1, 'air_date' => Clock::day(-10)],
+            ['season' => 1, 'number' => 2, 'air_date' => Clock::day(-3)],
+        ];
+        $this->providers->tmdbShow(803, 'tt1000016', [], $episodes)->tvdbUnknown('tt1000016');
+        import_show($this->pdo, 'tt1000016', background: true);
+        $viewer = $this->user();
+        $this->watch($viewer, 'tt1000016', '1-1');
+
+        // Meanwhile the show came in by the new IMDB id, which TVmaze linked first.
+        $this->newProviders()
+            ->tvmazeShow(83, 'tt1000017', [], [
+                ['season' => 1, 'number' => 1, 'airdate' => Clock::day(-10)],
+                ['season' => 1, 'number' => 2, 'airdate' => Clock::day(-3)],
+            ])
+            ->tvdbUnknown('tt1000017');
+        import_show($this->pdo, 'tt1000017', background: true);
+        $other = $this->user('other@example.com');
+        $this->watch($other, 'tt1000017', '1-2');
+
+        // TMDB links the new id now too; the old one leads nowhere.
+        $this->newProviders()->tmdbShow(803, 'tt1000017', [], $episodes)->tvdbUnknown('tt1000017');
+        $this->assertSame('tt1000017', import_show($this->pdo, 'tt1000016', background: true));
+
+        $this->assertSame(['tt1000017'], array_column($this->rows('SELECT imdb_id FROM shows'), 'imdb_id'));
+        $this->assertSame('tt1000017', $this->value('SELECT show_imdb_id FROM user_shows WHERE user_id = ?', [$viewer]));
+        $this->assertSame(['1-1'], $this->watched($viewer));
+        $this->assertSame(['1-2'], $this->watched($other));
+    }
+
+    public function testAShowKeepsItsImdbIdUnlessAProviderLinksAnotherOneToIt(): void
+    {
+        $episodes = [['season' => 1, 'number' => 1, 'air_date' => Clock::day(-10)]];
+        $this->providers->tmdbShow(802, 'tt1000014', [], $episodes)->tvdbUnknown('tt1000014');
+        import_show($this->pdo, 'tt1000014', background: true);
+
+        // TMDB's record still links the id; only the lookup by it fails.
+        $this->newProviders()->on(tmdb_api_url('/tv/802/external_ids'), ['imdb_id' => 'tt1000014']);
+        $this->assertImportFails('tt1000014');
+
+        // It links another id, but by that one TMDB finds another show (a
+        // wrong link): importing by it would bring that show's data.
+        $this->newProviders()
+            ->tmdbShow(802, 'tt1000015', [], $episodes)
+            ->tmdbShow(999, 'tt1000015', ['name' => 'Another Show'], $episodes);
+        $this->assertImportFails('tt1000014');
+
+        $this->assertSame(['tt1000014'], array_column($this->rows('SELECT imdb_id FROM shows'), 'imdb_id'));
+    }
+
     public function testAWebImportLeavesManyEpisodeIdsToTheWorker(): void
     {
         $episodes = [];
@@ -365,6 +459,17 @@ final class ImportShowTest extends DatabaseTestCase
         ], 700);
         import_show($this->pdo, 'tt0983983', background: true);
         $this->assertSame(array_column($eps, 'name'), array_column($this->episodes('tt0983983'), 'name'));
+    }
+
+    /** import_show($id) finds no provider that knows the show. */
+    private function assertImportFails(string $id): void
+    {
+        try {
+            import_show($this->pdo, $id, background: true);
+            $this->fail("the import of $id went through");
+        } catch (\RuntimeException $e) {
+            $this->assertSame('Show not found on TMDB or TVmaze.', $e->getMessage());
+        }
     }
 
     /** The episode numbers TMDB was asked an IMDB id for, in order. */

@@ -34,6 +34,10 @@ watched, and keep a movie watchlist. Live at https://tvtakip.akifuygun.com.
   Every import asks the provider whether it links an IMDB id by now; once it does,
   the title moves to that id together with its tracking and watched marks, and the
   old address redirects.
+- **A show whose IMDB id is replaced** (IMDB merges a duplicate entry, and TMDB and
+  TVmaze follow) moves the same way: when no provider finds a cached show by its IMDB
+  id any more, the import asks for it by the id TMDB or TVmaze gave it, and moves it
+  to the IMDB id they link now. The old address then answers 404.
 - **Freshness is scheduled:** a cron worker (`scripts/refresh_worker.php`, every
   minute) re-imports shows that are due — synced more than 12 h ago while an episode
   airs within two weeks, otherwise 48 h, or a week once ended or canceled (so renewals
@@ -312,7 +316,8 @@ first and deploys nothing unless both pass. The tests need the local MySQL runni
   `tests\Integration\` imports shows and movies into a database of their own,
   `tvtakip_test`, with `tests\Support\FakeProviders.php` answering for TMDB,
   TVmaze and TheTVDB: what each provider contributes, what a later import keeps
-  or clears, pruning, provisional ids moving to their IMDB id, the episode-id
+  or clears, pruning, provisional ids moving to their IMDB id, shows moving to a
+  replaced IMDB id, the episode-id
   lookups — and the "has it aired" checks, run by MySQL at a fixed moment, and the
   calendar. Alone: `C:\tvtakip-dev\php\php.exe vendor\bin\phpunit` (or with
   `--filter <name>`). The tests never use `config.php`, this machine's database or

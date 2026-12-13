@@ -692,16 +692,19 @@ function trailer_json(array $byLang): ?string
  * Canonical show upsert. COALESCE guards: a provider with less data can
  * never blank out values another already filled in. synced_at only moves
  * when a completed import says so. $idsPending: the import left the episode
- * IMDB ids to the cron worker.
+ * IMDB ids to the cron worker. 'tmdb_id' / 'tvmaze_id': the providers' own
+ * ids of the show, for when its IMDB id stops leading anywhere (relinked_base()).
  */
 function upsert_show(PDO $pdo, array $show, bool $markSynced, bool $idsPending = false): void
 {
     $stmt = $pdo->prepare(
         'INSERT INTO shows
-            (imdb_id, name, original_name, original_language, image_url, backdrop_url, gallery, trailer, status,
-             overview, overview_tr, premiered, genres, network, rating, runtime, synced_at, ids_pending)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, IF(?, NOW(), NULL), ?)
+            (imdb_id, tmdb_id, tvmaze_id, name, original_name, original_language, image_url, backdrop_url, gallery,
+             trailer, status, overview, overview_tr, premiered, genres, network, rating, runtime, synced_at, ids_pending)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, IF(?, NOW(), NULL), ?)
          ON DUPLICATE KEY UPDATE
+             tmdb_id = COALESCE(VALUES(tmdb_id), tmdb_id),
+             tvmaze_id = COALESCE(VALUES(tvmaze_id), tvmaze_id),
              name = VALUES(name),
              original_name = COALESCE(VALUES(original_name), original_name),
              original_language = COALESCE(VALUES(original_language), original_language),
@@ -722,6 +725,8 @@ function upsert_show(PDO $pdo, array $show, bool $markSynced, bool $idsPending =
     );
     $stmt->execute([
         $show['imdb_id'],
+        $show['tmdb_id'] ?? null,
+        $show['tvmaze_id'] ?? null,
         mb_substr(trim((string) ($show['name'] ?? '')) ?: $show['imdb_id'], 0, 255),
         mb_substr((string) ($show['original_name'] ?? ''), 0, 255) ?: null,
         $show['original_language'] ?? null,
@@ -860,6 +865,19 @@ function stored_episode_ids(PDO $pdo, string $imdbId): array
     return $stored;
 }
 
+/** TMDB's and TVmaze's own ids of the show stored under $id, as
+ *  ['tmdb' => ?int, 'tvmaze' => ?int]: null where not known (or not cached). */
+function stored_provider_ids(PDO $pdo, string $id): array
+{
+    $stmt = $pdo->prepare('SELECT tmdb_id, tvmaze_id FROM shows WHERE imdb_id = ?');
+    $stmt->execute([$id]);
+    $row = $stmt->fetch() ?: [];
+    return [
+        'tmdb' => isset($row['tmdb_id']) ? (int) $row['tmdb_id'] : null,
+        'tvmaze' => isset($row['tvmaze_id']) ? (int) $row['tvmaze_id'] : null,
+    ];
+}
+
 /**
  * The IMDB ids TMDB has for a show's episodes ([season, number] pairs), keyed
  * "season-number": the id, or '' when TMDB has none. An episode whose lookup
@@ -889,8 +907,9 @@ function tmdb_episode_imdb_ids(int $tmdbId, array $episodes): array
 }
 
 /**
- * A title ($table 'shows' | 'movies') stored under the provisional id $old
- * has the IMDB id $imdbId now: move it there. Everything hanging on the key —
+ * A title ($table 'shows' | 'movies') stored under $old — a provisional id,
+ * or (a show) an IMDB id the providers have replaced — has the IMDB id
+ * $imdbId now: move it there. Everything hanging on the key —
  * who tracks it, its episodes and through them the watched marks — follows
  * (ON UPDATE CASCADE). False when $imdbId is cached as well: nothing moved,
  * the caller folds the old row into that one (merge_show() / merge_movie()).
@@ -911,8 +930,9 @@ function promote_title(PDO $pdo, string $table, string $old, string $imdbId): bo
 }
 
 /**
- * Fold the show stored under the provisional id $old into $imdbId — the same
- * show, cached under both. Who tracks it, the watched marks of the episodes
+ * Fold the show stored under $old (a provisional id, or an IMDB id the
+ * providers have replaced) into $imdbId — the same show, cached under both.
+ * Who tracks it, the watched marks of the episodes
  * both list (by season and number) and the admin's settings move over; the
  * old row goes, with what is left on it.
  */
@@ -943,7 +963,7 @@ function merge_show(PDO $pdo, string $old, string $imdbId): void
  * The IMDB id of the show the provisional id $id stands for, once its
  * provider links one; else null. One provider call — for a provisional id
  * that isn't cached, to tell an old link to a show since moved to its IMDB
- * id from a show that is simply new here.
+ * id from a show that is simply new here; and in relinked_base().
  */
 function promoted_show_id(string $id): ?string
 {
@@ -955,11 +975,38 @@ function promoted_show_id(string $id): ?string
 }
 
 /**
+ * Base show + episodes of a cached show whose IMDB id $id $provider ('tmdb' |
+ * 'tvmaze') no longer finds, fetched by the IMDB id that provider's record of
+ * the show — its own id $providerId, stored by an earlier import — links now:
+ * IMDB replaced the id (merged a duplicate entry, say) and the providers
+ * followed. The show's 'imdb_id' is that new id; import_show() moves the
+ * stored show to it. Null — no call made — without $providerId. Null too
+ * when the record links no other IMDB id (the lookup by $id merely failed),
+ * or when by the new one the provider finds another record (a wrong link):
+ * then the import fails, as before.
+ */
+function relinked_base(string $id, string $provider, ?int $providerId): ?array
+{
+    if (!$providerId || !valid_imdb_id($id)) {
+        return null;
+    }
+    $linked = promoted_show_id(($provider === 'tmdb' ? 'tm' : 'mz') . $providerId);
+    if ($linked === null || $linked === $id) {
+        return null;
+    }
+    $sameRecord = $provider === 'tmdb'
+        ? tmdb_id($linked, 'tv') === $providerId
+        : (tvmaze_lookup($linked)['id'] ?? null) === $providerId;
+    return $sameRecord ? fetch_base_from_tmdb($linked) ?? fetch_base_from_tvmaze($linked) : null;
+}
+
+/**
  * Import (or refresh) one show in one pass: everything is fetched from the
  * providers first, then written in a single transaction. Returns the key the
  * show is stored under: $id — or, for a provisional $id whose show has an
- * IMDB id by now, that IMDB id (the stored show moves to it). Throws
- * RuntimeException when no provider knows the show.
+ * IMDB id by now, that IMDB id; or, for an IMDB id the providers have
+ * replaced, the one they link now (relinked_base()). The stored show moves to
+ * it. Throws RuntimeException when no provider knows the show.
  *
  * $prune: also DELETE episodes the providers no longer list (renumbered or
  * removed) — only the manual "Refresh" uses this, so a transient provider gap
@@ -974,11 +1021,17 @@ function import_show(PDO $pdo, string $id, bool $prune = false, bool $background
 {
     @set_time_limit($background ? 0 : 120);
 
-    // The only read, ahead of every provider call: nothing below needs the
+    // The only reads, ahead of every provider call: nothing below needs the
     // database until the final write.
     $storedIds = stored_episode_ids($pdo, $id);
+    $known = stored_provider_ids($pdo, $id);
 
-    $payload = fetch_base_from_tmdb($id) ?? fetch_base_from_tvmaze($id);
+    // Where a provider no longer finds a cached show by its IMDB id, its own
+    // id of the show may lead to the IMDB id it links now.
+    $payload = fetch_base_from_tmdb($id)
+        ?? relinked_base($id, 'tmdb', $known['tmdb'])
+        ?? fetch_base_from_tvmaze($id)
+        ?? relinked_base($id, 'tvmaze', $known['tvmaze']);
     if (!$payload) {
         throw new RuntimeException('Show not found on TMDB or TVmaze.');
     }
@@ -1152,13 +1205,21 @@ function import_show(PDO $pdo, string $id, bool $prune = false, bool $background
         unset($ep);
     }
 
-    // The provisional ids the show may be stored under, now that it has an
-    // IMDB id: the one it was asked for by, or one from an earlier import —
-    // this one may have come in by the IMDB id (a search result, a link).
-    $provisional = $imdbId === null ? [] : array_filter([
-        isset($payload['tmdb_id']) ? 'tm' . $payload['tmdb_id'] : null,
-        $mazeId ? 'mz' . $mazeId : null,
-    ]);
+    $payload['show']['tmdb_id'] = $payload['tmdb_id'] ?? null;
+    $payload['show']['tvmaze_id'] = $mazeId;
+
+    // The other keys the show may be stored under. Its provisional ids, now
+    // that it has an IMDB id: the one it was asked for by, or one from an
+    // earlier import — this one may have come in by the IMDB id (a search
+    // result, a link). And the IMDB id it was asked for by, when the
+    // providers have replaced that one (relinked_base()).
+    $formerIds = array_unique(array_filter([
+        ...($imdbId === null ? [] : [
+            isset($payload['tmdb_id']) ? 'tm' . $payload['tmdb_id'] : null,
+            $mazeId ? 'mz' . $mazeId : null,
+        ]),
+        $id !== $showId ? $id : null,
+    ]));
 
     // Everything is fetched: write it in one transaction. db_live() is the
     // safety net for a connection the server dropped during the fetches.
@@ -1167,7 +1228,7 @@ function import_show(PDO $pdo, string $id, bool $prune = false, bool $background
     try {
         // Moving comes first, so the upserts land on the moved rows; a row
         // that can't move is folded in once the episodes are there.
-        $twins = array_filter($provisional, fn($old) => !promote_title($pdo, 'shows', $old, $showId));
+        $twins = array_filter($formerIds, fn($old) => !promote_title($pdo, 'shows', $old, $showId));
         upsert_show($pdo, $payload['show'], true, $idsPending);
         upsert_episodes($pdo, $showId, $payload['episodes']);
         foreach ($twins as $old) {

@@ -143,8 +143,9 @@ function refresh_due_movies(PDO $pdo): array
         ->fetchAll();
 }
 
-/** " -> ttNNN" for the log when an import moved a title from its provisional
- *  id $id to the IMDB id $storedAs. */
+/** " -> ttNNN" for the log when an import moved a title from $id (a
+ *  provisional id, or an IMDB id the providers replaced) to the IMDB id
+ *  $storedAs. */
 function refresh_moved(string $id, string $storedAs): string
 {
     return $storedAs !== $id ? " -> $storedAs" : '';
@@ -153,7 +154,7 @@ function refresh_moved(string $id, string $storedAs): string
 /**
  * Re-import a show this run has claimed and log the outcome; false when the
  * import failed. When the show's episode list or status changed — or the show
- * moved from a provisional id to its IMDB id — the open requests of the users
+ * moved to another key (see refresh_moved()) — the open requests of the users
  * tracking it are told: their My Shows reloads on it.
  * No pruning here: a provider hiccup during a bulk run would otherwise drop
  * episodes across every show at once (the per-show Refresh button prunes).
